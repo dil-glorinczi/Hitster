@@ -45,9 +45,17 @@
   .hidden { display:none !important; }
   /* A Spotify-lejatszo a DOM-ban van es "lathato", de egy atlatszatlan reteg
      teljesen eltakarja: igy jatszik, megsem latszik belole se cim, se boritó. */
-  .player { position:relative; width:100%; height:80px; margin-top:18px; border-radius:14px; overflow:hidden; }
-  .player .cover { position:absolute; inset:0; z-index:5; background:var(--bg2);
-    display:flex; align-items:center; justify-content:center; font-size:12px; letter-spacing:.18em; color:rgba(251,246,230,.45); }
+  /* A Spotify kompakt embedet teljes, fix 320×80 méretben hozzuk létre,
+     majd letakarjuk a cím/előadó/borító részt. Csak a jobb oldali play/pause
+     vezérlő marad látható és érinthető. */
+  .player { position:relative; width:320px; max-width:100%; height:80px; margin-top:18px; border-radius:14px; overflow:hidden; }
+  .player.hidden { display:none !important; }
+  .embed-clipper { position:absolute; inset:0; overflow:hidden; border-radius:14px; background:var(--bg2); }
+  #embed { position:absolute; left:0; top:0; width:320px; height:80px; }
+  .player-cover { position:absolute; left:0; top:0; width:250px; height:80px; z-index:5;
+    background:var(--bg2); pointer-events:auto; }
+  .player-hint { text-align:center; margin-top:8px; font-size:13px; color:#ffd9a8; line-height:1.4; }
+  .player.hidden + .player-hint { display:none !important; }
   footer { margin-top:14px; font-size:11px; opacity:.5; text-align:center; }
 </style>
 </head>
@@ -83,10 +91,13 @@
   </div>
   <div class="msg" id="msg"></div>
 
-  <div class="player" aria-hidden="true">
-    <div id="embed"></div>
-    <div class="cover">♪ ♪ ♪</div>
+  <div class="player hidden" id="playerBox">
+    <div class="embed-clipper">
+      <div id="embed"></div>
+      <div class="player-cover" aria-hidden="true"></div>
+    </div>
   </div>
+  <div class="player-hint hidden" id="playerHint">Ha a nagy Lejátszás gombtól néma marad, érintsd meg az alatta lévő kis Spotify ▶ gombot. A cím és az előadó ki van takarva.</div>
 </main>
 <footer>A lejátszás a Spotify beágyazott lejátszójával történik. Bejelentkezés nélkül csak 30 mp-es előnézet szól.</footer>
 
@@ -10245,6 +10256,7 @@ let controller = null;
 let cur = null;            // { id, uri, startMs, durMs }
 let phase = "idle";        // idle | scanning | ready | starting | seeking | playing | done
 let clipStartPos = 0, stopTimer = null, startWatchdog = null, wakeLock = null;
+let controlsTimer = null;
 
 // ---------------------------------------------------------------- Spotify API
 const apiReady = new Promise((resolve) => { window.onSpotifyIframeApiReady = resolve; });
@@ -10259,6 +10271,8 @@ function getController(uri) {
     api.createController($("embed"), { uri, width: "100%", height: 80 }, (c) => {
       controller = c;
       c.addListener("playback_update", onUpdate);
+      c.addListener("playback_started", () => { msg(""); });
+      $("playerBox").classList.remove("hidden");
       resolve(c);
     });
   }));
@@ -10329,33 +10343,49 @@ function onCard(id) {
   stopCamera(); buzz(60);
   const durMs = DURATIONS[id] || 0;
   cur = { id, uri: "spotify:track:" + id, durMs, startMs: durMs ? pickStart(durMs, CLIP_MS) : null };
-  phase = "ready";
-  center('<div class="note">♪</div><div class="sub">Kártya beolvasva.<br>Koppints a lejátszásra!</div>');
-  show(["btnPlay", "btnNext"]);
+  phase = "loading";
+  center('<div class="note">♪</div><div class="sub">Spotify-lejátszó betöltése…</div>');
+  show(["btnNext"]);
   msg("");
-  // Elore betoltjuk, hogy a koppintasra azonnal induljon.
-  getController(cur.uri).then((c) => c.loadUri(cur.uri, false, cur.startMs ? cur.startMs / 1000 : 0));
+  $("playerHint").classList.add("hidden");
+  // Előre betöltjük a számot és a kezdőpontot. Ezután a felhasználói érintésre
+  // a play() szinkron módon hívható — Android Chrome így nem veszti el a
+  // user-gesture jogosultságot egy Promise.then() közben.
+  getController(cur.uri).then((c) => {
+    if (!cur) return;
+    c.loadEntity(cur.uri, false, cur.startMs ? cur.startMs / 1000 : 0);
+    phase = "ready";
+    center('<div class="note">♪</div><div class="sub">Kártya beolvasva.<br>Koppints a lejátszásra!</div>');
+    show(["btnPlay", "btnNext"]);
+  }).catch(() => {
+    phase = "ready";
+    msg("A Spotify-lejátszó nem töltődött be. Ellenőrizd az internetkapcsolatot.");
+    show(["btnPlay", "btnNext"]);
+  });
 }
 
 function play(newStart) {
   if (!cur) return;
+  if (!controller) { msg("A Spotify-lejátszó még töltődik — várj egy pillanatot."); return; }
   if (newStart && cur.durMs) cur.startMs = pickStart(cur.durMs, CLIP_MS);
   msg("");
   phase = "starting";
   center('<div class="big" id="cd">30</div><div class="sub">Figyelj…</div>');
   ring(true, 1);
   show(["btnNext"]);
-  getController(cur.uri).then((c) => {
-    if (cur.startMs) c.seek(cur.startMs / 1000);   // mar a play elott a helyere ugrik
-    c.play();
-  });
+  $("playerHint").classList.remove("hidden");
+  // A PLAY szinkron, közvetlenül az érintésből indul. Előtte már betöltöttük
+  // a számot a véletlen kezdőponttal — nem veszítjük el a Chrome user gesture-t.
+  try { controller.play(); }
+  catch (e) { msg("Nem sikerült elindítani. Koppints a Spotify ▶ gombra lent."); }
   clearTimeout(startWatchdog);
   startWatchdog = setTimeout(() => {
     if (phase === "starting" || phase === "seeking") {
-      msg("Nem indult el a lejátszás. Koppints újra a Lejátszásra.");
+      msg("Nem indult el automatikusan. Koppints a kis Spotify ▶ gombra lent — a dal neve nem látszik.");
       phase = "ready"; ring(false);
-      center('<div class="note">♪</div><div class="sub">Koppints a lejátszásra!</div>');
-      show(["btnPlay", "btnNext"]);
+      center('<div class="note">♪</div><div class="sub">Koppints a Spotify ▶ gombra lent!</div>');
+      show(["btnNext"]);
+      $("playerHint").classList.remove("hidden");
     }
   }, 9000);
 }
@@ -10370,6 +10400,16 @@ function onUpdate(e) {
   }
   const preview = isPreview(dur);
   const target = preview ? 0 : (cur.startMs || 0);
+
+  // Ha a programozott c.play()-t az Android Chrome blokkolja, a Spotify sajat
+  // gombjaval inditott hang is playback_update-t kuld. Ezt ugyanabba a normal
+  // inditasi agba tereljuk, hogy a 30 mp-es meres onnan kezdodjon.
+  if ((phase === "ready" || phase === "done") && !d.isPaused && dur > 0) {
+    phase = "starting";
+    $("playerHint").classList.add("hidden");
+    center('<div class="big" id="cd">30</div><div class="sub">Figyelj…</div>');
+    ring(true, 1);
+  }
 
   if (phase === "starting" && !d.isPaused && dur > 0) {
     // Elonezet modban az elore kert ugras (a teljes dal hossza alapjan) a 30 s-os
