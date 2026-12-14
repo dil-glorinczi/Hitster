@@ -55,6 +55,7 @@
   .player-cover { position:absolute; left:0; top:0; width:250px; height:80px; z-index:5;
     background:var(--bg2); pointer-events:auto; }
   .player-hint { text-align:center; margin-top:8px; font-size:13px; color:#ffd9a8; line-height:1.4; }
+  .player-hint::after { content:" If it is not visible, the browser may block Spotify embeds."; }
   .player.hidden + .player-hint { display:none !important; }
   footer { margin-top:14px; font-size:11px; opacity:.5; text-align:center; }
 </style>
@@ -97,7 +98,7 @@
       <div class="player-cover" aria-hidden="true"></div>
     </div>
   </div>
-  <div class="player-hint hidden" id="playerHint">Ha a nagy Lejátszás gombtól néma marad, érintsd meg az alatta lévő kis Spotify ▶ gombot. A cím és az előadó ki van takarva.</div>
+  <div class="player-hint hidden" id="playerHint">If the big play button stays silent, tap the small Spotify ▶ control below it. The title, artist, and cover are hidden.</div>
 </main>
 <footer>A lejátszás a Spotify beágyazott lejátszójával történik. Bejelentkezés nélkül csak 30 mp-es előnézet szól.</footer>
 
@@ -10269,7 +10270,7 @@ function getController(uri) {
   if (controller) return Promise.resolve(controller);
   return apiReady.then((api) => new Promise((resolve) => {
     clearTimeout(apiTimeout);
-    api.createController($("embed"), { uri, width: "100%", height: 80 }, (c) => {
+    api.createController($("embed"), { uri, width: 320, height: 80 }, (c) => {
       controller = c;
       c.addListener("playback_update", onUpdate);
       c.addListener("playback_started", () => {
@@ -10371,11 +10372,11 @@ function onCard(id) {
 
 function play(newStart) {
   if (!cur) return;
-  if (!controller) { msg("A Spotify-lejátszó még töltődik — várj egy pillanatot."); return; }
+  if (!controller) { msg("The Spotify player is still loading—wait a moment, then try again."); return; }
   if (newStart && cur.durMs) cur.startMs = pickStart(cur.durMs, CLIP_MS);
-  msg("A Spotify-lejátszó betöltése…");
+  msg("Starting Spotify…");
   phase = "starting";
-  center('<div class="note">♪</div><div class="sub">A kis Spotify ▶ gombbal indítsd el.<br>A számláló csak akkor indul, amikor ténylegesen szól.</div>');
+  center('<div class="note">♪</div><div class="sub">Starting the track…<br>The timer begins only when audio position moves.</div>');
   ring(false);
   show(["btnNext"]);
   $("playerHint").classList.remove("hidden");
@@ -10384,14 +10385,20 @@ function play(newStart) {
   lastPosition = null;
   lastState = null;
   try {
-    controller.loadEntity(cur.uri, false, cur.startMs ? cur.startMs / 1000 : 0);
+    // The track was loaded when the card was scanned. Start synchronously in
+    // this tap handler; Chrome may reject playback queued later. For a fresh
+    // random excerpt, seek the loaded track to a new random position.
+    if (newStart && cur.startMs) controller.seek(cur.startMs / 1000);
+    controller.play();
   } catch (e) {
-    msg("Nem sikerült betölteni a dalt. Próbáld újra, vagy frissítsd az oldalt.");
+    phase = "ready";
+    msg("Spotify could not start. Tap the visible Spotify play control below.");
   }
   clearTimeout(startWatchdog);
   startWatchdog = setTimeout(() => {
     if (phase === "starting" || phase === "seeking") {
-      msg("A Spotify készen áll? Koppints a látható kis Spotify ▶ gombra. Ha a lejátszó nem látszik, frissítsd az oldalt.");
+      msg("No playback progress detected. Tap the visible Spotify ▶ control below. If the player is missing, reload this page.");
+      $("playerHint").classList.remove("hidden");
     }
   }, 12000);
 }
