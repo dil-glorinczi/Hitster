@@ -10255,14 +10255,15 @@ let stream = null, scanning = false;
 let controller = null;
 let cur = null;            // { id, uri, startMs, durMs }
 let phase = "idle";        // idle | scanning | ready | starting | seeking | playing | done
-let clipStartPos = 0, stopTimer = null, startWatchdog = null, wakeLock = null;
-let controlsTimer = null;
+let clipElapsedMs = 0, lastPosition = null, lastState = null;
+let stopTimer = null, startWatchdog = null, wakeLock = null;
+let playbackStartedEvent = false;
 
 // ---------------------------------------------------------------- Spotify API
 const apiReady = new Promise((resolve) => { window.onSpotifyIframeApiReady = resolve; });
 const apiTimeout = setTimeout(() => {
-  if (!controller) msg("A Spotify-lejátszó nem töltődött be. Van internet? Frissítsd az oldalt.");
-}, 12000);
+  if (!controller) msg("A Spotify-lejátszó nem töltődött be. Ellenőrizd az internetet, kapcsold ki a reklámblokkolót ehhez az oldalhoz, majd töltsd újra.");
+}, 20000);
 
 function getController(uri) {
   if (controller) return Promise.resolve(controller);
@@ -10271,7 +10272,11 @@ function getController(uri) {
     api.createController($("embed"), { uri, width: "100%", height: 80 }, (c) => {
       controller = c;
       c.addListener("playback_update", onUpdate);
-      c.addListener("playback_started", () => { msg(""); });
+      c.addListener("playback_started", () => {
+        playbackStartedEvent = true;
+        msg("");
+      });
+      c.addListener("ready", () => { msg(""); });
       $("playerBox").classList.remove("hidden");
       resolve(c);
     });
@@ -10368,71 +10373,84 @@ function play(newStart) {
   if (!cur) return;
   if (!controller) { msg("A Spotify-lejátszó még töltődik — várj egy pillanatot."); return; }
   if (newStart && cur.durMs) cur.startMs = pickStart(cur.durMs, CLIP_MS);
-  msg("");
+  msg("A Spotify-lejátszó betöltése…");
   phase = "starting";
-  center('<div class="big" id="cd">30</div><div class="sub">Figyelj…</div>');
-  ring(true, 1);
+  center('<div class="note">♪</div><div class="sub">A kis Spotify ▶ gombbal indítsd el.<br>A számláló csak akkor indul, amikor ténylegesen szól.</div>');
+  ring(false);
   show(["btnNext"]);
   $("playerHint").classList.remove("hidden");
-  // A PLAY szinkron, közvetlenül az érintésből indul. Előtte már betöltöttük
-  // a számot a véletlen kezdőponttal — nem veszítjük el a Chrome user gesture-t.
-  try { controller.play(); }
-  catch (e) { msg("Nem sikerült elindítani. Koppints a Spotify ▶ gombra lent."); }
+  playbackStartedEvent = false;
+  clipElapsedMs = 0;
+  lastPosition = null;
+  lastState = null;
+  try {
+    controller.loadEntity(cur.uri, false, cur.startMs ? cur.startMs / 1000 : 0);
+  } catch (e) {
+    msg("Nem sikerült betölteni a dalt. Próbáld újra, vagy frissítsd az oldalt.");
+  }
   clearTimeout(startWatchdog);
   startWatchdog = setTimeout(() => {
     if (phase === "starting" || phase === "seeking") {
-      msg("Nem indult el automatikusan. Koppints a kis Spotify ▶ gombra lent — a dal neve nem látszik.");
-      phase = "ready"; ring(false);
-      center('<div class="note">♪</div><div class="sub">Koppints a Spotify ▶ gombra lent!</div>');
-      show(["btnNext"]);
-      $("playerHint").classList.remove("hidden");
+      msg("A Spotify készen áll? Koppints a látható kis Spotify ▶ gombra. Ha a lejátszó nem látszik, frissítsd az oldalt.");
     }
-  }, 9000);
+  }, 12000);
 }
 
 function onUpdate(e) {
   const d = e.data || {};
-  const pos = d.position || 0, dur = d.duration || 0;
-  if (!cur) return;
-  if (dur && !cur.durMs) {                   // ismeretlen kartya: most tudjuk meg a hosszat
+  const pos = Number(d.position) || 0, dur = Number(d.duration) || 0;
+  if (!cur || !dur) return;
+  if (dur && !cur.durMs) {
     cur.durMs = dur;
     if (cur.startMs === null) cur.startMs = pickStart(dur, CLIP_MS);
   }
   const preview = isPreview(dur);
   const target = preview ? 0 : (cur.startMs || 0);
+  const active = !d.isPaused && !d.isBuffering;
 
-  // Ha a programozott c.play()-t az Android Chrome blokkolja, a Spotify sajat
-  // gombjaval inditott hang is playback_update-t kuld. Ezt ugyanabba a normal
-  // inditasi agba tereljuk, hogy a 30 mp-es meres onnan kezdodjon.
-  if ((phase === "ready" || phase === "done") && !d.isPaused && dur > 0) {
-    phase = "starting";
-    $("playerHint").classList.add("hidden");
-    center('<div class="big" id="cd">30</div><div class="sub">Figyelj…</div>');
-    ring(true, 1);
+  // Csak akkor tekintjük indulásnak, ha a lejátszási pozíció ténylegesen
+  // megmozdult. A Spotify iframe lehet „play” állapotban, miközben még
+  // bufferel — ettől korábban 2–3 másodperc után lejárt az ál-visszaszámlálás.
+  if (phase === "starting" || phase === "seeking") {
+    if (!active) { lastPosition = null; return; }
+    if (preview && pos > 1800) {
+      controller.seek(0); phase = "seeking"; lastPosition = null; return;
+    }
+    if (!preview && target > 0 && Math.abs(pos - target) > 2500) {
+      controller.seek(target / 1000); phase = "seeking"; lastPosition = null; return;
+    }
+    if (lastPosition !== null && pos > lastPosition + 20) {
+      beginClip(pos, preview);
+      lastPosition = pos;
+      return;
+    }
+    lastPosition = pos;
+    return;
   }
 
-  if (phase === "starting" && !d.isPaused && dur > 0) {
-    // Elonezet modban az elore kert ugras (a teljes dal hossza alapjan) a 30 s-os
-    // klipen kivulre esne -> vissza az elejere.
-    if (preview && pos > 1500) { controller.seek(0); phase = "seeking"; return; }
-    if (target > 0 && Math.abs(pos - target) > 2500) { controller.seek(target / 1000); phase = "seeking"; return; }
-    beginClip(pos, preview);
-  } else if (phase === "seeking" && !d.isPaused && Math.abs(pos - target) <= 2500) {
-    beginClip(pos, preview);
-  } else if (phase === "playing") {
-    const left = Math.max(0, CLIP_MS - (pos - clipStartPos));
+  if (phase === "playing") {
+    if (!active) { lastPosition = null; return; }  // pausa/buffer alatt nem számolunk
+    if (lastPosition !== null) {
+      const delta = pos - lastPosition;
+      if (delta > 0 && delta < 2500) clipElapsedMs += delta;
+      // Nagy ugrás (seek, app-váltás, hálózati szünet) nem számít játékidőnek.
+    }
+    lastPosition = pos;
+    const left = Math.max(0, CLIP_MS - clipElapsedMs);
     const cd = $("cd"); if (cd) cd.textContent = Math.ceil(left / 1000);
     ring(true, left / CLIP_MS);
-    if (left <= 0 || (preview && dur && pos >= dur - 300)) finishClip();   // pufferelesi 'szunet' NEM allitja le
+    if (clipElapsedMs >= CLIP_MS || (preview && pos >= dur - 300)) finishClip();
   }
 }
 
 function beginClip(pos, preview) {
   clearTimeout(startWatchdog);
-  phase = "playing"; clipStartPos = pos;
-  if (preview) msg("Csak a Spotify 30 mp-es előnézete szól – a véletlen részlethez jelentkezz be a Spotifyba ebben a böngészőben.");
-  clearTimeout(stopTimer);
-  stopTimer = setTimeout(finishClip, CLIP_MS + 1500);   // tartalek, ha elmaradnak a frissitesek
+  phase = "playing";
+  clipElapsedMs = 0;
+  lastPosition = pos;
+  if (preview) msg("Spotify csak 30 mp-es előnézetet ad. Ha ennél rövidebbnek tűnik, a betöltés/kapcsolat akadt meg; próbáld újra stabil Wi-Fi-n.");
+  else msg("");
+  // Nincs falióra-alapú leállítás: bufferelés és app-váltás alatt nem fogy a 30 mp.
 }
 
 function finishClip() {
@@ -10443,10 +10461,12 @@ function finishClip() {
   ring(true, 0); buzz([40, 60, 40]);
   center('<div class="big">0</div><div class="sub">Lejárt az idő!<br>Hová teszed az idővonalon?</div>');
   show(["rowAfter", "btnNext"]);
+  $("playerHint").classList.remove("hidden");
 }
 
 function stopPlayback() {
   clearTimeout(stopTimer); clearTimeout(startWatchdog);
+  clipElapsedMs = 0; lastPosition = null;
   if (controller && (phase === "playing" || phase === "starting" || phase === "seeking")) { try { controller.pause(); } catch (e) {} }
 }
 
